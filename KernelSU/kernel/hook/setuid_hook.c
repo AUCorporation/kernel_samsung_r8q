@@ -40,7 +40,7 @@ static inline bool is_zygote_isolated_service_uid(uid_t uid)
 static inline bool is_zygote_normal_app_uid(uid_t uid)
 {
     uid %= 100000;
-    return (uid >= 10000 && uid < 19999);
+    return (uid >= 10000 && uid <= 19999);
 }
 
 extern u32 susfs_zygote_sid;

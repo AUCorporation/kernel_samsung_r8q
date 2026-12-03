@@ -4,8 +4,17 @@
 #include <linux/namei.h>
 #include <linux/cred.h>
 #include <linux/xattr.h>
+#include <linux/uaccess.h>
 #include <linux/module.h>
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+#include <linux/susfs_def.h>
+extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
+#endif
 #include "nomount.h"
+
+static LLIST_HEAD(nm_retired_dirs);
+static void nm_reclaim(struct work_struct *work);
+static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
 
 /*** Helpers ***/
 
@@ -166,7 +175,11 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
 static void nm_dir_rcu_free(struct rcu_head *head)
 {
     struct nm_dir_node *dir = container_of(head, struct nm_dir_node, rcu);
-    if (dir->pinned_dentry) dput(dir->pinned_dentry);
+    if (dir->pinned_dentry) {
+        llist_add(&dir->free_node, &nm_retired_dirs);
+        schedule_work(&nm_reclaim_work);
+        return;
+    }
     kfree(rcu_dereference_raw(dir->children));
     kfree(dir);
 }
@@ -658,6 +671,8 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
         i_size_write(v_inode, size);
 }
 
+static inline void nm_clear_inode_private(struct inode *inode);
+
 static int nm_open(struct inode *inode, struct file *file)
 {
     struct nm_inode_info *info = inode->i_private;
@@ -672,6 +687,7 @@ static int nm_open(struct inode *inode, struct file *file)
     bool readonly = (file->f_flags & ~(O_LARGEFILE | O_CLOEXEC)) == O_RDONLY;
     if (readonly && (real_file = smp_load_acquire(&info->r_file)) && real_file->f_cred == file->f_cred) {
         if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
+        if (S_ISREG(inode->i_mode)) nm_clear_inode_private(inode);
         file->private_data = real_file;
         return 0;
     }
@@ -680,6 +696,7 @@ static int nm_open(struct inode *inode, struct file *file)
     if (IS_ERR(real_file)) return PTR_ERR(real_file);
 
     if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
+    if (S_ISREG(inode->i_mode)) nm_clear_inode_private(inode);
     file->private_data = real_file;
     if (readonly && !READ_ONCE(info->r_file) && S_ISREG(inode->i_mode)) {
         unsigned long magic = info->r_path.dentry->d_sb->s_magic;
@@ -857,8 +874,19 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
 
     if (likely(res == 0)) {
-        stat->ino = v_inode->i_ino;
-        stat->dev = v_inode->i_sb->s_dev;
+        bool keep_kstat = false;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+        if (info->r_path.dentry && susfs_is_current_app_uid()) {
+            struct inode *r_inode = d_backing_inode(info->r_path.dentry);
+            bool is_fuse = false;
+            if (r_inode && susfs_is_inode_sus_kstat(r_inode, &is_fuse))
+                keep_kstat = true;
+        }
+#endif
+        if (!keep_kstat) {
+            stat->ino = v_inode->i_ino;
+            stat->dev = v_inode->i_sb->s_dev;
+        }
         stat->mode = nm_visible_mode(stat->mode);
     }
     
@@ -1738,28 +1766,38 @@ static void nm_reclaim(struct work_struct *work)
 {
     struct nm_rule_array *arrays;
     struct nm_leaf *leaves;
+    struct llist_node *dirs;
+    struct nm_dir_node *dir, *tmp;
+
     mutex_lock(&nm_mutex);
     arrays = nm_retired_arrays;
     leaves = nm_retired_leaves;
     nm_retired_arrays = NULL;
     nm_retired_leaves = NULL;
     mutex_unlock(&nm_mutex);
-    if (!arrays && !leaves) return;
+    dirs = llist_del_all(&nm_retired_dirs);
 
-    synchronize_rcu();
-    while (arrays) {
-        struct nm_rule_array *arr = arrays;
-        arrays = arr->next;
-        nm_rule_array_free(arr);
+    if (arrays || leaves) {
+        synchronize_rcu();
+        while (arrays) {
+            struct nm_rule_array *arr = arrays;
+            arrays = arr->next;
+            nm_rule_array_free(arr);
+        }
+        while (leaves) {
+            struct nm_leaf *leaf = leaves;
+            leaves = leaf->next;
+            nm_leaf_put(leaf);
+        }
     }
-    while (leaves) {
-        struct nm_leaf *leaf = leaves;
-        leaves = leaf->next;
-        nm_leaf_put(leaf);
+
+    llist_for_each_entry_safe(dir, tmp, dirs, free_node) {
+        if (dir->pinned_dentry)
+            dput(dir->pinned_dentry);
+        kfree(rcu_dereference_raw(dir->children));
+        kfree(dir);
     }
 }
-
-static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
 
 static bool nm_shutdown_released;
 static void nm_shutdown_release(void)
@@ -2134,24 +2172,30 @@ static void nm_clear_state(int clear_flags)
 static int nm_process_payload(unsigned long user_addr)
 {
     struct nm_payload *payload;
-    struct page *page;
-    unsigned long pg_off = offset_in_page(user_addr);
     char *buf_ptr, *buf_end;
+    u32 cmd;
+    int ret;
 
     BUILD_BUG_ON(NM_LEAF_HT_BITS + NM_LIST_SKIP_BITS > 32);
 
-    if (pg_off + sizeof(*payload) > PAGE_SIZE || get_user_pages_fast(user_addr, 1, FOLL_WRITE, &page) != 1) 
-        return -EFAULT;
+    payload = kmalloc(sizeof(*payload), GFP_KERNEL);
+    if (!payload)
+        return -ENOMEM;
 
-    if ((payload = (void *)((char *)kmap(page) + pg_off))->magic != NM_MAGIC_SIG) {
-        kunmap(page);
-        put_page(page);
+    if (copy_from_user(payload, (const void __user *)user_addr, sizeof(*payload))) {
+        kfree(payload);
+        return -EFAULT;
+    }
+
+    if (payload->magic != NM_MAGIC_SIG) {
+        kfree(payload);
         return -EFAULT;
     }
 
     payload->status = 0;
+    cmd = payload->cmd;
 
-    switch (payload->cmd) {
+    switch (cmd) {
         case NM_CMD_GET_VERSION:
             memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = strlen(NOMOUNT_VERSION)));
             break;
@@ -2309,10 +2353,9 @@ static int nm_process_payload(unsigned long user_addr)
         }
     }
 
-    kunmap(page);
-    set_page_dirty_lock(page);
-    put_page(page);
-    return 0;
+    ret = copy_to_user((void __user *)user_addr, payload, sizeof(*payload)) ? -EFAULT : 0;
+    kfree(payload);
+    return ret;
 }
 
 static int nm_key_preparse(struct key_preparsed_payload *prep)
@@ -2352,6 +2395,7 @@ static void __exit nomount_exit(void)
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);
     rcu_barrier();
+    flush_work(&nm_reclaim_work);
     nm_info("Unloaded successfully\n");
 }
 

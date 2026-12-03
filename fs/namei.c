@@ -1725,16 +1725,6 @@ static int lookup_fast(struct nameidata *nd,
 		unsigned seq;
 		bool negative;
 		dentry = __d_lookup_rcu(parent, &nd->last, &seq);
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-		if (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry) && dentry->d_inode &&
-			susfs_is_inode_sus_path(dentry->d_inode))
-		{
-			if (d_in_lookup(dentry))
-				d_lookup_done(dentry);
-			// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count
-			dentry = NULL;
-		}
-#endif
 		if (unlikely(!dentry)) {
 			if (unlazy_walk(nd))
 				return -ECHILD;
@@ -1749,6 +1739,16 @@ static int lookup_fast(struct nameidata *nd,
 		negative = d_is_negative(dentry);
 		if (unlikely(read_seqcount_retry(&dentry->d_seq, seq)))
 			return -ECHILD;
+
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+		if (is_nd_state_lookup_last_and_open_last && !negative && *inode &&
+			susfs_is_inode_sus_path(*inode))
+		{
+			if (unlazy_walk(nd))
+				return -ECHILD;
+			return 0;
+		}
+#endif
 
 		/*
 		 * This sequence count validates that the parent had no
@@ -2294,8 +2294,8 @@ static int link_path_walk(const char *name, struct nameidata *nd)
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		{
-			struct dentry *dentry = nd->path.dentry;
-			if (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {
+			struct inode *cur_inode = READ_ONCE(nd->path.dentry->d_inode);
+			if (cur_inode && susfs_is_inode_sus_path(cur_inode)) {
 				// - No need to dput() here
 				// - return -ENOENT here since it is walking the sub path of sus path
 				return -ENOENT;

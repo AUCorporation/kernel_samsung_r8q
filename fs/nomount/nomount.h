@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/idr.h>
 #include <linux/list.h>
+#include <linux/llist.h>
 #include <linux/hashtable.h>
 #include <linux/rcupdate.h>
 #include <linux/workqueue.h>
@@ -99,6 +100,7 @@ struct nm_child_array {
 
 struct nm_dir_node {
     struct rcu_head rcu;
+    struct llist_node free_node;
     struct nm_child_array __rcu *children;
     int readdir_count;
     atomic_t refs;

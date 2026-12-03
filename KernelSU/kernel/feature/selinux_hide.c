@@ -116,13 +116,17 @@ void ksu_selinux_hide_add_rule(const char *src, const char *tgt)
     old_len = old_buf ? old_buf->len : 0;
 
     if (old_buf) {
+        size_t src_len = strlen(src);
+        size_t tgt_len = strlen(tgt);
+
         for (i = 0; i < old_len; ) {
             const char *csrc = old_buf->data + i;
             size_t ssz = strlen(csrc) + 1;
             const char *ctgt = csrc + ssz;
             size_t tsz = strlen(ctgt) + 1;
 
-            if (!strcmp(csrc + 1, src) && !strcmp(ctgt + 1, tgt))
+            if (!strncmp(csrc + 1, src, src_len) && csrc[src_len + 1] == ':' &&
+                !strncmp(ctgt + 1, tgt, tgt_len) && ctgt[tgt_len + 1] == ':')
                 goto out;
             i += ssz + tsz;
         }
@@ -375,23 +379,31 @@ passthrough:
     return orig_proc_pid_attr_write(file, ubuf, size, pos);
 }
 
+static DEFINE_MUTEX(ksu_selinux_hide_hook_mutex);
+
 static void ksu_hook_proc_attr_write(void)
 {
     struct file_operations *fops;
     int ret;
 
+    mutex_lock(&ksu_selinux_hide_hook_mutex);
     if (orig_proc_pid_attr_write)
-        return;
+        goto out;
 
     fops = ksu_resolve_fops("/proc/self/attr/current");
-    if (!fops || !fops->write)
-        return;
+    if (!fops || !fops->write || fops->write == ksu_proc_pid_attr_write)
+        goto out;
 
     g_proc_attr_fops = fops;
     orig_proc_pid_attr_write = fops->write;
     ret = ksu_patch_fops_slot((void **)&fops->write, ksu_proc_pid_attr_write);
-    if (ret)
+    if (ret) {
+        orig_proc_pid_attr_write = NULL;
+        g_proc_attr_fops = NULL;
         pr_warn("selinux_hide: proc_attr hook failed: %d\n", ret);
+    }
+out:
+    mutex_unlock(&ksu_selinux_hide_hook_mutex);
 }
 
 static void ksu_hook_transaction_write(void)
@@ -399,18 +411,24 @@ static void ksu_hook_transaction_write(void)
     struct file_operations *fops;
     int ret;
 
+    mutex_lock(&ksu_selinux_hide_hook_mutex);
     if (orig_sel_write)
-        return;
+        goto out;
 
     fops = ksu_resolve_fops("/sys/fs/selinux/context");
-    if (!fops || !fops->write)
-        return;
+    if (!fops || !fops->write || fops->write == ksu_sel_write)
+        goto out;
 
     g_sel_context_fops = fops;
     orig_sel_write = fops->write;
     ret = ksu_patch_fops_slot((void **)&fops->write, ksu_sel_write);
-    if (ret)
+    if (ret) {
+        orig_sel_write = NULL;
+        g_sel_context_fops = NULL;
         pr_warn("selinux_hide: patch write failed: %d\n", ret);
+    }
+out:
+    mutex_unlock(&ksu_selinux_hide_hook_mutex);
 }
 
 static struct page *ksu_fake_status_page __read_mostly = NULL;
@@ -430,17 +448,23 @@ static int ksu_prepare_fake_status_page(void)
 {
     struct page *real, *fake;
     struct selinux_kernel_status *rs, *fs;
+    int ret = 0;
 
+    mutex_lock(&ksu_selinux_hide_hook_mutex);
     if (READ_ONCE(ksu_fake_status_page))
-        return 0;
+        goto out;
 
     real = ksu_get_real_status_page();
-    if (!real)
-        return -ENOENT;
+    if (!real) {
+        ret = -ENOENT;
+        goto out;
+    }
 
     fake = alloc_page(GFP_KERNEL | __GFP_ZERO);
-    if (!fake)
-        return -ENOMEM;
+    if (!fake) {
+        ret = -ENOMEM;
+        goto out;
+    }
 
     rs = page_address(real);
     fs = page_address(fake);
@@ -451,13 +475,15 @@ static int ksu_prepare_fake_status_page(void)
     fs->sequence    = 4;
     fs->policyload  = 1;
 #else
-    fs->sequence    = 0;
-    fs->policyload  = 0;
+    fs->sequence    = 2;
+    fs->policyload  = 1;
 #endif
 
     smp_store_release(&ksu_fake_status_page, fake);
     pr_info_ratelimited("selinux_hide: fake status ready seq=%d\n", fs->sequence);
-    return 0;
+out:
+    mutex_unlock(&ksu_selinux_hide_hook_mutex);
+    return ret;
 }
 
 static __nocfi int ksu_status_open(struct inode *inode, struct file *filp)
@@ -477,18 +503,24 @@ static void ksu_hook_status_open(void)
     struct file_operations *fops;
     int ret;
 
+    mutex_lock(&ksu_selinux_hide_hook_mutex);
     if (orig_status_open)
-        return;
+        goto out;
 
     fops = ksu_resolve_fops("/sys/fs/selinux/status");
-    if (!fops || !fops->open)
-        return;
+    if (!fops || !fops->open || fops->open == ksu_status_open)
+        goto out;
 
     g_status_fops = fops;
     orig_status_open = fops->open;
     ret = ksu_patch_fops_slot((void **)&fops->open, ksu_status_open);
-    if (ret)
+    if (ret) {
+        orig_status_open = NULL;
+        g_status_fops = NULL;
         pr_warn("selinux_hide: patch status open failed: %d\n", ret);
+    }
+out:
+    mutex_unlock(&ksu_selinux_hide_hook_mutex);
 }
 
 static int selinux_hide_get(u64 *v)
@@ -579,12 +611,18 @@ void __exit ksu_selinux_hide_exit(void)
     ksu_rcu_replace(&ksu_hide_rule_list, NULL);
     mutex_unlock(&ksu_hide_list_mutex);
 
-    if (g_sel_context_fops && orig_sel_write)
+    mutex_lock(&ksu_selinux_hide_hook_mutex);
+    if (g_sel_context_fops && orig_sel_write) {
         ksu_patch_fops_slot((void **)&g_sel_context_fops->write, orig_sel_write);
-    if (g_status_fops && orig_status_open)
+        orig_sel_write = NULL;
+    }
+    if (g_status_fops && orig_status_open) {
         ksu_patch_fops_slot((void **)&g_status_fops->open, orig_status_open);
+        orig_status_open = NULL;
+    }
     if (g_proc_attr_fops && orig_proc_pid_attr_write) {
         ksu_patch_fops_slot((void **)&g_proc_attr_fops->write, orig_proc_pid_attr_write);
         orig_proc_pid_attr_write = NULL;
     }
+    mutex_unlock(&ksu_selinux_hide_hook_mutex);
 }

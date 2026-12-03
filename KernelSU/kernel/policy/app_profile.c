@@ -20,6 +20,9 @@
 #include "selinux/selinux.h"
 #include "infra/su_mount_ns.h"
 #include "hook/hook_manager.h"
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs_def.h>
+#endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
 static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
@@ -225,6 +228,9 @@ int escape_with_root_profile(void)
     setup_selinux(profile->selinux_domain, cred);
 
     commit_creds(cred);
+#ifdef CONFIG_KSU_SUSFS
+    susfs_clear_current_proc_umounted();
+#endif
 
     disable_seccomp();
 

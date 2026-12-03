@@ -234,9 +234,12 @@ out_unlock:
 	if (!lock)
 		goto do_stop_machine;
 
-	write_lock(lock);
-	apply_kernelsu_rules_fn((void *)db);
-	write_unlock(lock);
+	{
+		unsigned long flags;
+		write_lock_irqsave(lock, flags);
+		apply_kernelsu_rules_fn((void *)db);
+		write_unlock_irqrestore(lock, flags);
+	}
 	goto out_flush;
 
 do_stop_machine:
@@ -734,9 +737,12 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	if (!lock)
 		goto do_stop_machine;
 
-	write_lock(lock);
-	ret = handle_sepolicy_fn((void *)&ctx);
-	write_unlock(lock);
+	{
+		unsigned long flags;
+		write_lock_irqsave(lock, flags);
+		ret = handle_sepolicy_fn((void *)&ctx);
+		write_unlock_irqrestore(lock, flags);
+	}
 	goto out_done;
 
 do_stop_machine:
