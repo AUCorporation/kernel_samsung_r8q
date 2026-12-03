@@ -2,6 +2,9 @@
 #define __KSU_H_SUCOMPAT
 #include <linux/types.h>
 
+struct pt_regs;
+struct inode;
+
 extern bool ksu_su_compat_enabled;
 
 void ksu_sucompat_init(void);
