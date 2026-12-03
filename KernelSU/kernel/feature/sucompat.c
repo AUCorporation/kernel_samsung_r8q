@@ -103,14 +103,21 @@ int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
 		return 0;
 	}
 
+	if (unlikely(!filename_user)) {
+		return 0;
+	}
+
 	char path[sizeof(su) + 1];
 	memset(path, 0, sizeof(path));
 	strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
 	if (unlikely(!memcmp(path, su, sizeof(su)))) {
+		char __user *sh;
 		ksu_compat_sulog('a');
 		pr_info("faccessat su->sh!\n");
-		*filename_user = sh_user_path();
+		sh = sh_user_path();
+		if (sh)
+			*filename_user = sh;
 	}
 
 	return 0;
@@ -138,9 +145,12 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
 	strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
 	if (unlikely(!memcmp(path, su, sizeof(su)))) {
+		char __user *sh;
 		ksu_compat_sulog('s');
 		pr_info("newfstatat su->sh!\n");
-		*filename_user = sh_user_path();
+		sh = sh_user_path();
+		if (sh)
+			*filename_user = sh;
 	}
 
 	return 0;
@@ -262,7 +272,7 @@ int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
 		return 0;
 
 	filename = *filename_ptr;
-	if (IS_ERR(filename))
+	if (IS_ERR_OR_NULL(filename))
 		return 0;
 
 	if (likely(memcmp(filename->name, su, sizeof(su))))
