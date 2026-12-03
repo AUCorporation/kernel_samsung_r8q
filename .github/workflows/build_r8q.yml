@@ -1,0 +1,191 @@
+name: Build r8q Kernel (Official AnyKernel3 + Bandido Config)
+
+on:
+  push:
+    branches:
+      - main
+      - lineage-24.0
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "İsteğe bağlı özel sürüm etiketi (boş bırakılırsa otomatik üretilir)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  # LineageOS sm8250-common + r8q BoardConfig ile birebir aynı defconfig zinciri
+  # (kona.config YOK; doğru parça kona-sec-common.config).
+  DEFCONFIGS: "vendor/kona-perf_defconfig vendor/samsung/kona-sec-common.config vendor/samsung/r8q.config"
+  CLANG_VERSION: clang-r536225
+  # Ortak make argümanları: defconfig ve derleme aşaması AYNI derleyiciyi görmeli
+  # (aksi halde CONFIG_CC_IS_CLANG / CONFIG_LTO_CLANG gcc'ye göre yeniden hesaplanır).
+  MAKE_ARGS: >-
+    O=out ARCH=arm64
+    LLVM=1 LLVM_IAS=1
+    CC=clang
+    CROSS_COMPILE=aarch64-linux-gnu-
+    CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+    CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+
+jobs:
+  build-r8q:
+    name: Compile r8q & Package AnyKernel3 ZIP
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libssl-dev libelf-dev python3 python-is-python3 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            tar unzip xz-utils zip zstd device-tree-compiler
+
+      - name: Setup AOSP Clang Toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/toolchains/clang"
+          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VERSION}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 10 "$CLANG_URL" | tar -xz -C "$HOME/toolchains/clang"
+          test -x "$HOME/toolchains/clang/bin/clang"
+          echo "$HOME/toolchains/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/toolchains/clang/bin/clang" --version
+
+      - name: Setup Official AnyKernel3 with Bandido r8q Configuration
+        run: |
+          # AnyKernel3/ depoda commitli (Adım 1). Bu adım yalnızca klasör eksikse yedek olarak çalışır.
+          if [ ! -f "AnyKernel3/anykernel.sh" ]; then
+            rm -rf AnyKernel3
+            git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ./AnyKernel3
+            rm -rf AnyKernel3/.git AnyKernel3/.github
+            # Güncel AK3'te kabuk değişkenleri BÜYÜK harflidir (BLOCK=, IS_SLOT_DEVICE=).
+            sed -i 's/^kernel.string=.*/kernel.string=LineageOS 24 Non-GKI 4.19 Kernel for Samsung Galaxy S20 FE (r8q \/ sm8250)/' AnyKernel3/anykernel.sh
+            sed -i 's/^do.devicecheck=.*/do.devicecheck=1/' AnyKernel3/anykernel.sh
+            sed -i 's/^device.name1=.*/device.name1=r8q/' AnyKernel3/anykernel.sh
+            sed -i 's/^device.name2=.*/device.name2=r8qxx/' AnyKernel3/anykernel.sh
+            sed -i 's/^device.name3=.*/device.name3=r8qxxx/' AnyKernel3/anykernel.sh
+            sed -i 's/^device.name4=.*/device.name4=/' AnyKernel3/anykernel.sh
+            sed -i 's|^BLOCK=.*by-name/boot;|BLOCK=/dev/block/bootdevice/by-name/boot;|' AnyKernel3/anykernel.sh
+            sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0;/' AnyKernel3/anykernel.sh
+            # Örnek (tuna) ramdisk yamalarını kaldır
+            sed -i '/^# init.rc$/,/^append_file fstab.tuna/d' AnyKernel3/anykernel.sh
+          fi
+          grep -nE '^(device.name[1-3]|BLOCK|IS_SLOT_DEVICE|do.devicecheck)=' AnyKernel3/anykernel.sh
+
+      - name: Configure Kernel (r8q / sm8250)
+        run: |
+          set -euo pipefail
+          for c in $DEFCONFIGS; do
+            test -f "arch/arm64/configs/$c" || { echo "HATA: arch/arm64/configs/$c yok"; exit 1; }
+          done
+          make $MAKE_ARGS $DEFCONFIGS
+          make $MAKE_ARGS olddefconfig
+          grep -E '^CONFIG_(CC_IS_CLANG|LTO_CLANG|SEC_R8Q_PROJECT|MACH_R8Q_EUR_OPEN|BUILD_ARM64_DT_OVERLAY)=' out/.config
+
+      - name: Compile Kernel Image, DTB and DTBO
+        run: |
+          set -euo pipefail
+          # Varsayılan hedef: dtbs + Image-dtb (Image, kona*.dtb ve r8q *.dtbo dahil)
+          make -j$(nproc --all) $MAKE_ARGS 2>&1 | tee build.log
+          ls -la out/arch/arm64/boot/
+
+      - name: Verify Vanadium, KernelSU, SuSFS & NoMount Symbols
+        run: |
+          if [ -f "scripts/verify_symbols.sh" ]; then
+            chmod +x scripts/verify_symbols.sh
+            ./scripts/verify_symbols.sh out/vmlinux out/System.map
+          fi
+
+      - name: Package Flashable AnyKernel3 ZIP
+        id: package
+        run: |
+          set -euo pipefail
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DATE_STR=$(date -u +"%Y%m%d-%H%M")
+          ZIP_NAME="LOS24-r8q-Vanadium-KSU-SuSFS-NoMount-${DATE_STR}-${SHORT_SHA}.zip"
+          BOOT=out/arch/arm64/boot
+
+          rm -f AnyKernel3/Image* AnyKernel3/dtb* AnyKernel3/*.zip
+
+          # LineageOS r8q: BOARD_KERNEL_IMAGE_NAME := Image, header v2, dtb boot imajında ayrı.
+          if [ -f "$BOOT/Image" ]; then
+            cp "$BOOT/Image" AnyKernel3/Image
+          elif [ -f "$BOOT/Image.gz" ]; then
+            cp "$BOOT/Image.gz" AnyKernel3/Image.gz
+          else
+            echo "HATA: Kernel Image bulunamadi!"
+            exit 1
+          fi
+
+          # dtb: yalnızca kona taban dtb'leri (Bandido build_kernel.sh ile aynı sıra).
+          # vendor/qcom alt dizini derlenmiyor; bu üç dosya samsung/ Makefile'ı tarafından üretilir.
+          DTBDIR="$BOOT/dts/vendor/qcom"
+          for d in kona.dtb kona-v2.dtb kona-v2.1.dtb; do
+            test -f "$DTBDIR/$d" || { echo "HATA: $DTBDIR/$d yok"; exit 1; }
+          done
+          cat "$DTBDIR/kona.dtb" "$DTBDIR/kona-v2.dtb" "$DTBDIR/kona-v2.1.dtb" > AnyKernel3/dtb
+
+          # dtbo.img: ağaçta mkdtboimg.py yok; AOSP libufdt'den indirilir.
+          DTBO_FILES=$(find "$BOOT/dts/samsung/" -name "*.dtbo" | sort)
+          if [ -n "$DTBO_FILES" ]; then
+            curl -fsSL --retry 5 "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main/utils/src/mkdtboimg.py?format=TEXT" | base64 -d > mkdtboimg.py
+            python3 mkdtboimg.py create AnyKernel3/dtbo.img --page_size=4096 $DTBO_FILES
+            python3 mkdtboimg.py dump AnyKernel3/dtbo.img | sed -n '1,20p'
+          else
+            echo "UYARI: samsung *.dtbo bulunamadi, dtbo.img paketlenmiyor."
+          fi
+
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" . -x "*.git*" "README.md" "*placeholder"
+          cd ..
+
+          echo "zip_name=${ZIP_NAME}" >> $GITHUB_OUTPUT
+          echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "date_str=${DATE_STR}" >> $GITHUB_OUTPUT
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip_name }}
+          path: ${{ steps.package.outputs.zip_name }}
+          retention-days: 14
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            out/.config
+          if-no-files-found: ignore
+
+      - name: Publish Flashable ZIP to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || format('r8q-{0}-{1}', steps.package.outputs.date_str, steps.package.outputs.short_sha) }}
+          name: "r8q LineageOS 24 Kernel (${{ steps.package.outputs.date_str }} - ${{ steps.package.outputs.short_sha }})"
+          body: |
+            ### Samsung Galaxy S20 FE (`r8q` / `sm8250`) Custom Kernel
+            - **Taban:** LineageOS 24 (Linux 4.19 Non-GKI)
+            - **Modüller:** Vanadium Patches + KernelSU (Manuel Hook) + SuSFS + NoMount
+            - **Paketleme:** Resmi osm0sis/AnyKernel3 (Bandido r8q yapılandırmalı)
+            - **Commit:** `${{ github.sha }}`
+          files: |
+            ${{ steps.package.outputs.zip_name }}
+          draft: false
+          prerelease: false
